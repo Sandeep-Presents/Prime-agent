@@ -12,13 +12,18 @@ let tempDir = "";
 
 // These tests count spawns of a stub python; the default-on forkserver adds an
 // extra spawn + ready handshake the stub never answers, so pin direct-spawn.
+// They also assert the Jupyter client's startup failures, so pin that client.
 const savedForkFlag = process.env.PRIME_AGENT_KERNEL_FORKSERVER;
+const savedKernelFlag = process.env.PRIME_AGENT_KERNEL;
 beforeAll(() => {
 	process.env.PRIME_AGENT_KERNEL_FORKSERVER = "0";
+	process.env.PRIME_AGENT_KERNEL = "ipython";
 });
 afterAll(() => {
 	if (savedForkFlag === undefined) delete process.env.PRIME_AGENT_KERNEL_FORKSERVER;
 	else process.env.PRIME_AGENT_KERNEL_FORKSERVER = savedForkFlag;
+	if (savedKernelFlag === undefined) delete process.env.PRIME_AGENT_KERNEL;
+	else process.env.PRIME_AGENT_KERNEL = savedKernelFlag;
 });
 
 function writeFakePython(opts: { sleepSeconds?: number } = {}): { python: string; countRuns: () => number } {
@@ -123,7 +128,7 @@ describe("IpythonKernelProvisioner", () => {
 		provisioner.prewarm();
 		const messages: string[] = [];
 		const joined = provisioner.ensure((message) => messages.push(message));
-		expect(messages).toContain("Starting IPython kernel...");
+		expect(messages).toContain("Starting Python kernel...");
 		await expect(joined).rejects.toThrow();
 	});
 
@@ -162,7 +167,7 @@ describe("IpythonKernelProvisioner", () => {
 
 		const started = provisioner.ensure(undefined, controller.signal);
 		controller.abort();
-		await expect(started).rejects.toThrow("IPython execution aborted");
+		await expect(started).rejects.toThrow("Python execution aborted");
 		release();
 		await new Promise((r) => setTimeout(r, 50));
 
@@ -210,7 +215,7 @@ describe("IpythonKernelProvisioner", () => {
 		const controller = new AbortController();
 		controller.abort();
 
-		await expect(provisioner.ensure(undefined, controller.signal)).rejects.toThrow("IPython execution aborted");
+		await expect(provisioner.ensure(undefined, controller.signal)).rejects.toThrow("Python execution aborted");
 		expect(dispose).not.toHaveBeenCalled();
 		expect(provisioner.manager).toBe(manager);
 	});
@@ -290,7 +295,7 @@ describe("IpythonKernelProvisioner", () => {
 				signal: undefined,
 			},
 		);
-		expect(setWorkingMessage).toHaveBeenCalledWith("Waiting for IPython kernel...");
+		expect(setWorkingMessage).toHaveBeenCalledWith("Waiting for Python kernel...");
 		expect(setWorkingMessage).toHaveBeenLastCalledWith(undefined);
 	});
 
@@ -321,7 +326,7 @@ describe("IpythonKernelProvisioner", () => {
 		expect(ensure).toHaveBeenCalledTimes(2);
 		expect(kill).toHaveBeenCalledTimes(1);
 		expect(freshManager.execute).toHaveBeenCalledWith("x = 1", expect.objectContaining({ signal: undefined }));
-		expect(setWorkingMessage).toHaveBeenCalledWith("Restarting IPython kernel...");
+		expect(setWorkingMessage).toHaveBeenCalledWith("Restarting Python kernel...");
 		expect(setWorkingMessage).toHaveBeenLastCalledWith(undefined);
 	});
 

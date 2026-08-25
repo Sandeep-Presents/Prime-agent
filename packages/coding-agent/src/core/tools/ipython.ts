@@ -12,20 +12,28 @@ import {
 	type HostRequestHandlers,
 	type KernelAttachment,
 	KernelBusyAfterInterruptError,
+	type KernelClient,
 	type KernelDiffDisplay,
 	KernelManager,
 	type KernelSentAgentMessage,
+	ReplKernelManager,
+	usesIpythonKernel,
 } from "../kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../kernel/state-snapshot.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
-import { parseIpythonBashCell } from "./ipython-cell-code.js";
+import { parseIpythonBashCell, rewriteCellMagics } from "./ipython-cell-code.js";
 import { wrapToolDefinition } from "./tool-definition-wrapper.js";
 
-const RLM_BOOTSTRAP_BASE_CODE = `
+const RLM_BOOTSTRAP_HEADER_CODE = `
 import asyncio
 import os as _prime_agent_os
 
 _prime_agent_os.environ["NO_COLOR"] = "1"
+`.trim();
+
+// Only meaningful under the Jupyter client: the REPL runtime has no IPython
+// shell to configure and its event loop needs no nest_asyncio.
+const RLM_BOOTSTRAP_IPYTHON_CODE = `
 get_ipython().colors = "nocolor"
 
 try:
@@ -33,7 +41,9 @@ try:
     _prime_agent_nest_asyncio.apply()
 except Exception:
     pass
+`.trim();
 
+const RLM_BOOTSTRAP_RUNTIME_CODE = `
 try:
     import rlm as _prime_agent_rlm_module
     rlm = _prime_agent_rlm_module.rlm
@@ -74,13 +84,17 @@ except Exception as _prime_agent_rlm_error:
 `.trim();
 
 export function buildRlmBootstrapCode(pythonSkills: readonly PythonSkillRuntimeInfo[] = []): string {
+	const baseParts = [RLM_BOOTSTRAP_HEADER_CODE];
+	if (usesIpythonKernel()) baseParts.push(RLM_BOOTSTRAP_IPYTHON_CODE);
+	baseParts.push(RLM_BOOTSTRAP_RUNTIME_CODE);
+	const baseCode = baseParts.join("\n\n");
 	const importNames = [...new Set(pythonSkills.map((skill) => skill.importName))];
 	if (importNames.length === 0) {
-		return RLM_BOOTSTRAP_BASE_CODE;
+		return baseCode;
 	}
 
 	return `
-${RLM_BOOTSTRAP_BASE_CODE}
+${baseCode}
 
 import importlib as _prime_agent_importlib
 import inspect as _prime_agent_inspect
@@ -156,18 +170,18 @@ const ipythonSchema = Type.Object({
 const BUSY_KERNEL_WAIT_CHOICE = "Wait and preserve state";
 const BUSY_KERNEL_KILL_CHOICE = "Kill kernel and restart";
 const BUSY_KERNEL_PROMPT = [
-	"Interrupted IPython cell is still running",
-	"Ctrl+C sent an interrupt, but the previous cell has not stopped yet. A new IPython command cannot start until it finishes.",
-	"Waiting preserves the current kernel state. Killing restarts IPython and loses in-memory variables, imports, and running tasks.",
+	"Interrupted Python cell is still running",
+	"Ctrl+C sent an interrupt, but the previous cell has not stopped yet. A new command cannot start until it finishes.",
+	"Waiting preserves the current kernel state. Killing restarts the kernel and loses in-memory variables, imports, and running tasks.",
 ].join("\n");
 const KERNEL_RESTART_NOTICE = [
 	"<ipython_kernel_reset>",
-	"The IPython kernel was restarted after a previous interrupted cell kept running. Variables, imports, async tasks, and open resources from before the restart are no longer available; recreate them before using them.",
+	"The Python kernel was restarted after a previous interrupted cell kept running. Variables, imports, async tasks, and open resources from before the restart are no longer available; recreate them before using them.",
 	"</ipython_kernel_reset>",
 ].join("\n");
 
 function createAbortError(): Error {
-	return new Error("IPython execution aborted");
+	return new Error("Python execution aborted");
 }
 
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, onAbort?: () => void): Promise<T> {
@@ -274,7 +288,7 @@ export interface IpythonToolDetails {
 }
 
 export interface IpythonToolOptions {
-	/** Python override. Must have `ipykernel` installed. */
+	/** Python override. Needs `ipykernel` installed only when `PRIME_AGENT_KERNEL=ipython` selects the Jupyter kernel. */
 	python?: string;
 	env?: Record<string, string>;
 	/** Command prefix prepended to every %%bash cell. */
@@ -290,8 +304,8 @@ export interface IpythonToolOptions {
 	/** Resolves before this kernel starts — e.g. the previous provisioner's dispose, so a
 	 * /reload's old-kernel snapshot flush can't race the new kernel's restore. */
 	readyGate?: Promise<unknown>;
-	/** Filled with the live KernelManager after the first kernel start; cleared on construction. */
-	kernelManagerRef?: { current?: KernelManager };
+	/** Filled with the live kernel client after the first kernel start; cleared on construction. */
+	kernelManagerRef?: { current?: KernelClient };
 	/**
 	 * Fires once per kernel start when a previous session's namespace was revived
 	 * (some names restored or some failed), so the session can tell the model.
@@ -333,8 +347,8 @@ function applyShellSettingsToBashMagicCell(
  * attach mid-flight (a tool call racing a background prewarm()).
  */
 export class IpythonKernelProvisioner {
-	private managerPromise?: Promise<KernelManager>;
-	private startedManager?: KernelManager;
+	private managerPromise?: Promise<KernelClient>;
+	private startedManager?: KernelClient;
 	private readonly startupListeners = new Set<KernelBootstrapProgressHandler>();
 	private lastStartupMessage?: string;
 	private _lastRestore?: RestoreResult;
@@ -350,7 +364,7 @@ export class IpythonKernelProvisioner {
 	}
 
 	/** The kernel manager, once a startup has completed successfully. */
-	get manager(): KernelManager | undefined {
+	get manager(): KernelClient | undefined {
 		return this.startedManager;
 	}
 
@@ -419,7 +433,7 @@ export class IpythonKernelProvisioner {
 		}
 	}
 
-	ensure(onProgress?: KernelBootstrapProgressHandler, signal?: AbortSignal): Promise<KernelManager> {
+	ensure(onProgress?: KernelBootstrapProgressHandler, signal?: AbortSignal): Promise<KernelClient> {
 		if (signal?.aborted) {
 			return Promise.reject(createAbortError());
 		}
@@ -473,7 +487,7 @@ export class IpythonKernelProvisioner {
 		}
 	}
 
-	private async startKernel(signal?: AbortSignal): Promise<KernelManager> {
+	private async startKernel(signal?: AbortSignal): Promise<KernelClient> {
 		const startupAbort = createLinkedAbortSignal([this.disposeController.signal, signal]);
 		const startupSignal = startupAbort.signal;
 		// Wait for a previous provisioner (e.g. on /reload) to finish disposing — and
@@ -492,7 +506,9 @@ export class IpythonKernelProvisioner {
 			// without bash, where the runtime's teaching error fires instead).
 			const shellPath = resolveKernelBashShell(this.options?.shellPath);
 			const commandPrefix = this.options?.commandPrefix;
-			const m = new KernelManager({
+			// The Jupyter client is selected by PRIME_AGENT_KERNEL=ipython.
+			const KernelClientClass = usesIpythonKernel() ? KernelManager : ReplKernelManager;
+			const m = new KernelClientClass({
 				python: this.options?.python,
 				cwd: this.cwd,
 				// bash() reads these so it applies the same shell settings as %%bash cells.
@@ -513,7 +529,7 @@ export class IpythonKernelProvisioner {
 			try {
 				// Emitted synchronously (before the permit await) so a listener attaching
 				// mid-flight can replay the current stage.
-				this.emitStartupProgress("Starting IPython kernel...");
+				this.emitStartupProgress("Starting Python kernel...");
 				// Only the process spawn + port resolve contends for OS resources under a
 				// fan-out, and it is bounded by start()'s own timeouts — so the permit
 				// covers only start(). Restore/bootstrap run per-kernel afterwards and are
@@ -531,19 +547,19 @@ export class IpythonKernelProvisioner {
 				// then overwrites live handles (rlm, skills) on top of anything restored.
 				if (snapshotDir) {
 					const snapshotExisted = existsSync(snapshotPathIn(snapshotDir));
-					this.emitStartupProgress("Restoring IPython state...");
+					this.emitStartupProgress("Restoring Python state...");
 					const restore = await raceWithAbort(m.restoreState(), startupSignal);
 					if (snapshotExisted) {
 						pendingRestore = restore ?? { restored: [], failed: [], path: snapshotPathIn(snapshotDir) };
 					}
 				}
-				this.emitStartupProgress("Preparing IPython runtime...");
+				this.emitStartupProgress("Preparing Python runtime...");
 				const bootstrap = await m.execute(buildRlmBootstrapCode(this.options?.pythonSkills), {
 					signal: startupSignal,
 				});
 				if (bootstrap.status !== "ok") {
 					const details = [bootstrap.stderr, bootstrap.error?.traceback.join("\n")].filter(Boolean).join("\n");
-					throw new Error(`Failed to initialize rlm runtime in the IPython kernel:\n${details}`);
+					throw new Error(`Failed to initialize rlm runtime in the Python kernel:\n${details}`);
 				}
 			} catch (error) {
 				// Never leak the kernel's ZMQ sockets / temp dir if startup fails after spawn.
@@ -616,11 +632,11 @@ async function executeWithBusyKernelChoice(
 			}
 			const action = await chooseBusyKernelAction(ctx, signal);
 			if (action === "wait") {
-				onWorkingMessage("Waiting for IPython kernel...");
+				onWorkingMessage("Waiting for Python kernel...");
 				continue;
 			}
 			if (action === "kill") {
-				onWorkingMessage("Restarting IPython kernel...");
+				onWorkingMessage("Restarting Python kernel...");
 				await provisioner.kill();
 				kernelRestarted = true;
 				continue;
@@ -648,7 +664,7 @@ export function createIpythonToolDefinition(
 		name: "ipython",
 		label: "ipython",
 		description:
-			"Execute Python scratchpad code and `%%bash` shell cells in a persistent IPython kernel. Variables, imports, and loaded data persist across calls, and are revived on a best-effort basis when a session is resumed (objects that cannot be serialized are dropped and reported). Project imports, tests, scripts, CLIs, and dependency checks should run through the target project's own environment.",
+			"Execute Python scratchpad code and `%%bash` shell cells in a persistent Python kernel. Variables, imports, and loaded data persist across calls, and are revived on a best-effort basis when a session is resumed (objects that cannot be serialized are dropped and reported). Project imports, tests, scripts, CLIs, and dependency checks should run through the target project's own environment.",
 		promptSnippet: "ipython - persistent agent notebook for Python scratchpad code and %%bash orchestration",
 		// The kernel is single-threaded — pi must not run two ipython calls in parallel within a batch.
 		executionMode: "sequential",
@@ -668,7 +684,9 @@ export function createIpythonToolDefinition(
 			};
 
 			try {
-				const code = applyShellSettingsToBashMagicCell(params.code, options);
+				const code = usesIpythonKernel()
+					? applyShellSettingsToBashMagicCell(params.code, options)
+					: rewriteCellMagics(params.code);
 				const { result: r, kernelRestarted } = await executeWithBusyKernelChoice(
 					provisioner,
 					reportStartupProgress,
@@ -691,6 +709,9 @@ export function createIpythonToolDefinition(
 				if (r.result) text += (text ? "\n" : "") + r.result;
 				if (r.status === "error" && r.error) {
 					text += (text ? "\n" : "") + r.error.traceback.join("\n");
+				}
+				if (r.backgroundOutput) {
+					text += `${text ? "\n" : ""}[background output (unattributed)]\n${r.backgroundOutput}`;
 				}
 				if (kernelRestarted) {
 					text = text ? `${KERNEL_RESTART_NOTICE}\n\n${text}` : KERNEL_RESTART_NOTICE;
